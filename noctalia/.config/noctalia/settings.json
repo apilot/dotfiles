@@ -540,7 +540,7 @@
         {
           "defaultSettings": {
             "autoMount": false,
-            "fileBrowser": "yazi",
+            "fileBrowser": "xdg-open",
             "hideWhenEmpty": false,
             "iconColor": "none",
             "showBadge": false,
@@ -679,7 +679,7 @@
         {
           "defaultSettings": {
             "autoMount": false,
-            "fileBrowser": "yazi",
+            "fileBrowser": "xdg-open",
             "hideWhenEmpty": false,
             "iconColor": "none",
             "showBadge": false,

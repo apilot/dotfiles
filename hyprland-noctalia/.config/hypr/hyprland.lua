@@ -1,4 +1,4 @@
--- hyprland.lua -- Lua config for Hyprland 0.55.3
+-- hyprland.lua -- Lua config for Hyprland 0.57.2
 --
 -- Migrated 1:1 from the hyprlang config on hypr_text (hyprland/*.conf).
 -- New capability: per-output factory ICC profiles (PL2493H.icc) on both
@@ -8,10 +8,12 @@
 -- Letter/digit binds use X keycodes (`code:N`) -- layout-independent (us/ru).
 --
 -- Validation: `Hyprland --verify-config --config <this file>`
--- NOTE: --verify-config does NOT load plugins, so hy3:* dispatchers are
--- routed through `hyprctl dispatch` (robust at runtime) and `layout=hy3`
--- / `plugin.hy3` will produce hy3-related false-positive warnings under
--- verify -- these are expected and harmless.
+-- NOTE: --verify-config does NOT load plugins, so `layout=hy3` / `plugin.hy3`
+-- produce hy3-related false-positive warnings under verify -- expected, harmless.
+-- NOTE (0.57.2): `hyprctl dispatch hy3:*` is dead -- hyprctl routes dispatch
+-- through the Lua config VM and the colon in `hy3:xxx` breaks Lua parsing.
+-- The only runtime path to hy3 dispatchers is hl.plugin.hy3 factories (binds
+-- below); no external scripts / `hyprctl dispatch hy3:*` calls.
 
 ------------------------------------------------------------------
 -- variables  (variables.conf + monitors-detected.conf)
@@ -19,7 +21,7 @@
 local terminal     = "kitty"
 local browser      = "zen"
 local editor       = "geany"
-local fileExplorer = "thunar"
+local fileExplorer = "luciole"
 local mainMod      = "SUPER"
 
 -- detected by ~/.config/hypr/scripts/monitors-detect.sh
@@ -272,7 +274,7 @@ hl.window_rule({ opacity = 1, no_dim = true, no_blur = true, opaque = true, matc
 
 -- opacity rules (0.85 override 0.85 override)
 for _, m in ipairs({
-    { class = "^thunar$" }, { class = "^brave-browser$" },
+    { class = "^dev.noctalia.luciole$" }, { class = "^brave-browser$" },
     { title = "^(gedit)$" }, { title = "^(catfish)" }, { float = true },
 }) do
     hl.window_rule({ opacity = "0.85 override 0.85 override", match = m })
@@ -449,8 +451,10 @@ hl.on("hyprland.start", function()
     -- Lua has no synchronous `plugin = path` directive (text config only).
     -- hy3 is built manually against the system Hyprland headers and installed
     -- to /usr/lib64/libhy3.so (rebuild recipe: Obsidian "hy3 пересборка под
-    -- Hyprland"). Load is idempotent; the reload re-evals the config so the
-    -- guarded hy3 binds register (hl.plugin.hy3 exists only once loaded).
+    -- Hyprland"; 0.57+: add -DCMAKE_CXX_FLAGS="-I/usr/include/lua5.4" --
+    -- headers pull lua.h, hyprland.pc does not expose it). Load is idempotent;
+    -- the reload re-evals the config so the guarded hy3 binds register
+    -- (hl.plugin.hy3 exists only once loaded).
     -- NOTE: single sh -c so reload strictly follows the load (IPC race safety).
     hl.exec_cmd("sh -c 'hyprctl plugin list | grep -q hy3 || hyprctl plugin load /usr/lib64/libhy3.so; sleep 0.3; hyprctl reload'")
     -- exec (every-reload) items -- idempotent, safe to run once
