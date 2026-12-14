@@ -1,0 +1,7 @@
+[Unit]
+Description=herdr tab titles (tN · context)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/herdr-tab-titles
+Environment=HC_SOCKET=%t/herdr-core/default.sock
