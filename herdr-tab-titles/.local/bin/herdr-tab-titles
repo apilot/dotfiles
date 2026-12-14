@@ -17,6 +17,10 @@
 и не является авто-именем приложения (заголовок сессии / имя каталога),
 вкладка уходит в manual и далее не изменяется. Разблокировать:
   herdr-tab-titles --unpin tN
+
+Демон-режим (машинам без systemd, напр. OpenRC):
+  herdr-tab-titles --daemon [сек=15] — вечный цикл «прогон → сон».
+  Автостарт — guard-блок в ~/.zprofile (pgrep-guard + setsid).
 """
 import json
 import os
@@ -24,6 +28,7 @@ import pathlib
 import socket
 import subprocess
 import sys
+import time
 
 STATE = pathlib.Path.home() / ".cache/herdr-tab-titles.json"
 APP_SOCK = pathlib.Path.home() / ".config/herdr-app/herdr-app.sock"
@@ -161,7 +166,7 @@ def load_state():
     return {"auto": {}, "manual": []}
 
 
-def main():
+def main(quiet=False):
     r = hc("ls", "--json")
     if r.returncode != 0:
         sys.exit(f"hc ls failed: {r.stderr.strip()}")
@@ -218,11 +223,25 @@ def main():
 
     STATE.parent.mkdir(parents=True, exist_ok=True)
     STATE.write_text(json.dumps(state, ensure_ascii=False, indent=1))
-    print(f"ok: channel={channel} auto={len(state['auto'])} manual={state['manual']}")
+    if not quiet:
+        print(f"ok: channel={channel} auto={len(state['auto'])} manual={state['manual']}")
+
+
+def daemon(interval=15):
+    """Вечный цикл «прогон → сон» для машин без systemd (OpenRC)."""
+    while True:
+        try:
+            main(quiet=True)
+        except SystemExit as e:  # herdr-core ещё не поднят и т.п. — ретрай тиком
+            print(f"cycle failed: {e}", file=sys.stderr)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        time.sleep(interval)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "--unpin":
+    if sys.argv[1:2] == ["--unpin"]:
         state = load_state()
         for a in sys.argv[2:]:
             state["manual"] = [x for x in state["manual"] if x != a]
@@ -231,4 +250,10 @@ if __name__ == "__main__":
         STATE.parent.mkdir(parents=True, exist_ok=True)
         STATE.write_text(json.dumps(state, ensure_ascii=False, indent=1))
         sys.exit(0)
-    main()
+    if sys.argv[1:2] == ["--daemon"]:
+        interval = 15
+        if len(sys.argv) > 2 and sys.argv[2].isdigit():
+            interval = max(5, int(sys.argv[2]))
+        daemon(interval)
+    else:
+        main()
