@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Проставляет вкладкам herdr имена «tN · контекст» — в том поле, которое
+показывает GUI herdr-app.
+
+Каналы записи (в порядке приоритета):
+  1) окно открыто — app-сокет ~/.config/herdr-app/herdr-app.sock:
+     {"do":"tab.rename","args":{"id":<tab-id>,"name":…}} (GUI обновляется сразу);
+  2) окно закрыто — layout-документ "herdr-app" в core-сокете:
+     doc.get → правка tabs[].name → doc.set с ретраем при конфликте версий.
+Параллельно поддерживает where-лейблы core (видны в hc ls / агентам) в том же
+виде; GUI их не показывает, это вспомогательный канал.
+
+Контекст: заголовок сессии агента (hc get), иначе basename(cwd). Усечение 40.
+Локальные вкладки только (tN); remote (machine/tN) не трогает — там свой сервис.
+
+Ручное переименование в GUI закрепляется: если имя вкладки изменилось не нами
+и не является авто-именем приложения (заголовок сессии / имя каталога),
+вкладка уходит в manual и далее не изменяется. Разблокировать:
+  herdr-tab-titles --unpin tN
+"""
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+
+STATE = pathlib.Path.home() / ".cache/herdr-tab-titles.json"
+APP_SOCK = pathlib.Path.home() / ".config/herdr-app/herdr-app.sock"
+HC_SOCKET = os.environ.get("HC_SOCKET", "/run/user/1000/herdr-core/default.sock")
+MAXCTX = 40
+DOC_RETRIES = 3
+
+
+def hc(*args):
+    return subprocess.run(["hc", *args], capture_output=True, text=True)
+
+
+def sock_line(path, obj):
+    """Один JSON-запрос — один JSON-ответ строкой (протокол app/core сокетов)."""
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(str(path))
+    s.sendall((json.dumps(obj) + "\n").encode())
+    buf = b""
+    while not buf.endswith(b"\n"):
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf)
+
+
+def app_req(obj):
+    try:
+        return sock_line(APP_SOCK, obj)
+    except OSError:
+        return None  # окна нет / сокет не отвечает
+
+
+def core_rpc(method, params):
+    return sock_line(HC_SOCKET, {"jsonrpc": "2.0", "id": 1, "method": method,
+                                 "params": params})
+
+
+def context(addr, t):
+    # заголовок сессии агента есть только в hc get (в ls status — строка)
+    r = hc("get", addr, "--json")
+    if r.returncode == 0:
+        st = json.loads(r.stdout).get("status")
+        if isinstance(st, dict) and (st.get("title") or "").strip():
+            return st["title"].strip()[:MAXCTX]
+    st = t.get("status")
+    if isinstance(st, dict) and (st.get("title") or "").strip():
+        return st["title"].strip()[:MAXCTX]
+    return pathlib.Path(t.get("cwd") or "/").name or "?"
+
+
+def doc_blocks(node):
+    out = []
+    if isinstance(node, dict):
+        c = node.get("content")
+        if isinstance(c, dict) and "terminal" in c:
+            out.append(c["terminal"])
+        for k in ("children", "items", "rows", "cols"):
+            for ch in node.get(k) or []:
+                out += doc_blocks(ch)
+    elif isinstance(node, list):
+        for ch in node:
+            out += doc_blocks(ch)
+    return out
+
+
+def app_snapshot():
+    """addr → (tab_id, name) через app-сокет; None если окна нет."""
+    ls = app_req({"ls": True})
+    if not ls or "spaces" not in ls:
+        return None
+    out = {}
+    for sp in ls["spaces"]:
+        for tb in sp.get("tabs", []):
+            for t in tb.get("terminals") or []:
+                addr = t.get("terminal") or ""
+                if addr and "/" not in addr:
+                    out[addr] = (tb["id"], tb.get("name") or "")
+    return out or None
+
+
+def doc_snapshot():
+    """addr → (tab_id, name) через layout-документ core; None если нет док-та."""
+    r = core_rpc("doc.get", {"name": "herdr-app"})
+    res = r.get("result")
+    if not res or res.get("value") in (None, {}):
+        return None, None
+    out = {}
+    for sp in res["value"].get("spaces", []):
+        for tb in sp.get("tabs", []):
+            for term in doc_blocks(tb.get("root")):
+                if "/" not in term:
+                    out[term] = (tb["id"], tb.get("name") or "")
+    return out, res
+
+
+def rename_doc(doc_res, tab_id, name):
+    """Правит имя вкладки в документе core, с ретраем при конфликте версий."""
+    for _ in range(DOC_RETRIES):
+        r = core_rpc("doc.get", {"name": "herdr-app"})
+        res = r.get("result")
+        if not res or res.get("value") in (None, {}):
+            return False
+        value, version = res["value"], res["version"]
+        for sp in value.get("spaces", []):
+            for tb in sp.get("tabs", []):
+                if tb["id"] == tab_id:
+                    tb["name"] = name
+                    w = core_rpc("doc.set", {"name": "herdr-app",
+                                             "value": value, "version": version})
+                    if "error" not in w:
+                        return True
+                    if (w["error"].get("data") or {}).get("kind") != "conflict":
+                        return False
+                    break  # конфликт → перечитать и попробовать снова
+    return False
+
+
+def looks_auto(name, ctx, base):
+    """Авто-имя приложения (не ручное): пустое/позиция, каталог, сессия."""
+    if not name:
+        return True
+    if name == base:
+        return True
+    return bool(ctx) and ctx in name
+
+
+def load_state():
+    if STATE.exists():
+        s = json.loads(STATE.read_text())
+        s.setdefault("auto", {})
+        s.setdefault("manual", [])
+        return s
+    return {"auto": {}, "manual": []}
+
+
+def main():
+    r = hc("ls", "--json")
+    if r.returncode != 0:
+        sys.exit(f"hc ls failed: {r.stderr.strip()}")
+    live = [t for t in json.loads(r.stdout)["terminals"] if "/" not in t["address"]]
+    live_addrs = {t["address"] for t in live}
+
+    snap = app_snapshot()
+    channel = "app"
+    if snap is None:
+        snap, _doc = doc_snapshot()
+        channel = "doc"
+        if snap is None:
+            sys.exit("no app socket and no herdr-app document in core")
+
+    state = load_state()
+    state["auto"] = {a: v for a, v in state["auto"].items() if a in live_addrs}
+    state["manual"] = [a for a in state["manual"] if a in live_addrs]
+
+    for t in live:
+        addr = t["address"]
+        where = t.get("where") or ""
+        info = snap.get(addr)
+        if info is None:  # вкладка не в layout (окно не показывало её ещё)
+            continue
+        tab_id, cur = info
+        if addr in state["manual"]:
+            continue
+
+        last = state["auto"].get(addr)
+        if last is not None and cur != last and not looks_auto(
+                cur, context(addr, t), pathlib.Path(t.get("cwd") or "/").name):
+            # имя изменили не мы и не авто → ручное, закрепляем
+            state["manual"].append(addr)
+            print(f"pinned {addr}: {cur!r}")
+            continue
+
+        want = f"{addr} · {context(addr, t)}"
+        if cur != want:
+            if channel == "app":
+                resp = app_req({"do": "tab.rename",
+                                "args": {"id": tab_id, "name": want}})
+                ok = bool(resp) and "ok" in resp
+            else:
+                ok = rename_doc(_doc, tab_id, want)
+            if not ok:
+                print(f"{addr}: rename failed ({channel})", file=sys.stderr)
+                continue
+            print(f"renamed {addr}: {cur!r} → {want!r} ({channel})")
+        if want != where:
+            w = hc("label", addr, f"where={want}")
+            if w.returncode != 0:
+                print(f"{addr}: label failed: {w.stderr.strip()}", file=sys.stderr)
+        state["auto"][addr] = want
+
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(state, ensure_ascii=False, indent=1))
+    print(f"ok: channel={channel} auto={len(state['auto'])} manual={state['manual']}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--unpin":
+        state = load_state()
+        for a in sys.argv[2:]:
+            state["manual"] = [x for x in state["manual"] if x != a]
+            state["auto"].pop(a, None)
+            print(f"unpinned {a}")
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        STATE.write_text(json.dumps(state, ensure_ascii=False, indent=1))
+        sys.exit(0)
+    main()
